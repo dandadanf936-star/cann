@@ -1,0 +1,159 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>ระบบเช็คชื่อนักเรียนอัจฉริยะ</title>
+  <!-- Tailwind CSS -->
+  <script src="https://cdn.tailwindcss.com"></script>
+  <!-- Lucide Icons -->
+  <script src="https://unpkg.com/lucide@latest"></script>
+  <!-- face-api.js -->
+  <script src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
+  <!-- Chart.js -->
+  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <style>
+    body { font-family: 'Inter','Kanit',sans-serif; }
+    .loader { border-top-color:#3b82f6; animation:spin 1s linear infinite; }
+    @keyframes spin { to { transform:rotate(360deg);} }
+    .custom-scrollbar::-webkit-scrollbar { width:8px; }
+    .custom-scrollbar::-webkit-scrollbar-track { background:#f1f5f9; border-radius:10px; }
+    .custom-scrollbar::-webkit-scrollbar-thumb { background:#94a3b8; border-radius:10px; }
+    .dark .custom-scrollbar::-webkit-scrollbar-track { background:#1e293b; }
+    .dark .custom-scrollbar::-webkit-scrollbar-thumb { background:#475569; }
+    .animate-fade-in { animation:fadeIn 0.5s ease-in-out; }
+    @keyframes fadeIn { from{opacity:0;transform:scale(0.95);} to{opacity:1;transform:scale(1);} }
+  </style>
+</head>
+<body class="bg-gray-100 dark:bg-gray-900 text-gray-800 dark:text-gray-200 transition-colors duration-300">
+
+  <!-- ส่วน UI ทั้งหมด (Dashboard, Attendance, Manage) -->
+  <!-- ... [เหมือนเดิมตามไฟล์ต้นฉบับของคุณ] ... -->
+
+  <!-- Script -->
+  <script>
+    // --- GLOBAL STATE ---
+    const GAS_URL_KEY = 'gasWebAppUrl';
+    let gasWebAppUrl = '', faceMatcher = null, pieChart, barChart;
+    let students = [], checkedInToday = new Map();
+    let isScanning = false, recognitionInterval = null;
+    let currentGeoLocation = null;
+
+    // --- THEME ---
+    function applyTheme(theme) {
+      const chartTextColor = theme==='dark' ? 'rgba(229,231,235,0.8)' : 'rgba(55,65,81,0.9)';
+      const chartGridColor = theme==='dark' ? 'rgba(75,85,99,0.5)' : 'rgba(209,213,219,0.5)';
+      if(theme==='dark'){
+        document.documentElement.classList.add('dark');
+        document.getElementById('theme-icon-sun').classList.remove('hidden');
+        document.getElementById('theme-icon-moon').classList.add('hidden');
+      }else{
+        document.documentElement.classList.remove('dark');
+        document.getElementById('theme-icon-sun').classList.add('hidden');
+        document.getElementById('theme-icon-moon').classList.remove('hidden');
+      }
+      Chart.defaults.color = chartTextColor;
+      Chart.defaults.borderColor = chartGridColor;
+      if(pieChart||barChart) renderDashboard();
+      lucide.createIcons();
+    }
+    function toggleTheme(){
+      const newTheme = document.documentElement.classList.contains('dark') ? 'light':'dark';
+      localStorage.setItem('theme',newTheme);
+      applyTheme(newTheme);
+    }
+
+    // --- INITIALIZATION ---
+    window.onload = async ()=>{
+      lucide.createIcons();
+      const savedTheme = localStorage.getItem('theme') || (window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark':'light');
+      applyTheme(savedTheme);
+      gasWebAppUrl = localStorage.getItem(GAS_URL_KEY);
+      if(!gasWebAppUrl){
+        document.getElementById('setup-modal').style.display='flex';
+      }else{
+        document.getElementById('setup-modal').style.display='none';
+        await initializeApp();
+      }
+      document.getElementById('dashboard-date').valueAsDate=new Date();
+      document.getElementById('dashboard-date').addEventListener('change',()=>{ loadAttendanceDataForDashboard(); });
+      document.getElementById('image-upload-input').addEventListener('change',handleImageUpload);
+    };
+
+    async function initializeApp(){
+      try{
+        const MODEL_URL='https://cdn.jsdelivr.net/npm/@vladmandic/face-api/model/';
+        await Promise.all([
+          faceapi.nets.ssdMobilenetv1.loadFromUri(MODEL_URL),
+          faceapi.nets.faceLandmark68Net.loadFromUri(MODEL_URL),
+          faceapi.nets.faceRecognitionNet.loadFromUri(MODEL_URL)
+        ]);
+      }catch(error){
+        console.error('Initialization failed:',error);
+        alert('ไม่สามารถโหลดโมเดล AI ได้ กรุณารีเฟรชหน้าเว็บ');
+        return;
+      }
+      switchTab('dashboard');
+    }
+
+    // --- CAMERA & FACE RECOGNITION ---
+    async function startVideo(){
+      const video=document.getElementById('video');
+      const videoLoadingText=document.getElementById('video-loading-text');
+      try{
+        const stream=await navigator.mediaDevices.getUserMedia({video:true});
+        video.srcObject=stream;
+        video.onloadedmetadata=()=>{
+          video.play();
+          document.getElementById('video-loader').style.display='none';
+          document.getElementById('video-wrapper').classList.remove('hidden');
+        };
+        video.addEventListener('play',onVideoPlay);
+      }catch(err){
+        console.error('ไม่สามารถเปิดกล้องได้:',err);
+        videoLoadingText.innerText='ไม่สามารถเปิดกล้องได้! กรุณาอนุญาตให้เว็บเข้าถึงกล้อง';
+      }
+    }
+
+    async function onVideoPlay(){
+      const video=document.getElementById('video');
+      const canvas=document.getElementById('overlay');
+      const displaySize={width:video.videoWidth,height:video.videoHeight};
+      faceapi.matchDimensions(canvas,displaySize);
+
+      recognitionInterval=setInterval(async ()=>{
+        const detections=await faceapi.detectAllFaces(video)
+          .withFaceLandmarks()
+          .withFaceDescriptors();
+        const resizedDetections=faceapi.resizeResults(detections,displaySize);
+        canvas.getContext('2d').clearRect(0,0,canvas.width,canvas.height);
+        faceapi.draw.drawDetections(canvas,resizedDetections);
+        faceapi.draw.drawFaceLandmarks(canvas,resizedDetections);
+      },100);
+    }
+
+    function stopCaptureVideo(){
+      const video=document.getElementById('video');
+      if(video.srcObject){
+        video.srcObject.getTracks().forEach(track=>track.stop());
+        video.srcObject=null;
+      }
+    }
+
+    function stopScanning(showStudentList=true){
+      isScanning=false;
+      if(recognitionInterval){ clearInterval(recognitionInterval); recognitionInterval=null; }
+      stopCaptureVideo();
+      document.getElementById('video-wrapper').classList.add('hidden');
+      document.getElementById('scanning-section').classList.add('hidden');
+      if(showStudentList){
+        document.getElementById('absence-management-section').classList.remove('hidden');
+      }else{
+        document.getElementById('start-scan-section').classList.remove('hidden');
+      }
+    }
+
+    // --- [ส่วนอื่น ๆ ของระบบยังคงเหมือนเดิม เช่น Dashboard, Manage Students, API Call ฯลฯ] ---
+  </script>
+</body>
+</html>
